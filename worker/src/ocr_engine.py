@@ -33,12 +33,15 @@ class KoreanOcrEngine:
 
     def _ensure_loaded(self) -> Any:
         if self._engine is None:
-            from rapidocr import LangRec, RapidOCR
+            from rapidocr import EngineType, LangRec, ModelType, OCRVersion, RapidOCR
 
-            logger.info("Loading RapidOCR (Korean ONNX) model...")
+            logger.info("Loading RapidOCR (Korean PP-OCRv4 ONNX) model...")
             self._engine = RapidOCR(
                 params={
+                    "Rec.engine_type": EngineType.ONNXRUNTIME,
                     "Rec.lang_type": LangRec.KOREAN,
+                    "Rec.model_type": ModelType.MOBILE,
+                    "Rec.ocr_version": OCRVersion.PPOCRV4,
                 }
             )
             logger.info("RapidOCR (Korean) ready.")
