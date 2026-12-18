@@ -1,0 +1,68 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: photo-ai-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: photoai
+      POSTGRES_USER: photoai
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env}
+    volumes:
+      - ./db-data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U photoai -d photoai"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 1g
+
+  ml-worker:
+    image: ghcr.io/${GHCR_OWNER:-your-github-username}/nas-photo-ai-worker:${IMAGE_TAG:-latest}
+    container_name: photo-ai-worker
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://photoai:${DB_PASSWORD}@db:5432/photoai
+      PHOTOS_ROOT: /photos
+      DATA_DIR: /data
+      SIGLIP_MODEL_REPO: ${SIGLIP_MODEL_REPO:-onnx-community/siglip2-base-patch16-256-ONNX}
+      SIGLIP_PRECISION: ${SIGLIP_PRECISION:-int8}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
+      IDLE_UNLOAD_SECONDS: ${IDLE_UNLOAD_SECONDS:-300}
+      SCAN_INTERVAL_SECONDS: ${SCAN_INTERVAL_SECONDS:-600}
+      INDEX_SCHEDULE_WINDOW: ${INDEX_SCHEDULE_WINDOW:-}
+      VIDEO_KEYFRAME_INTERVAL_SEC: ${VIDEO_KEYFRAME_INTERVAL_SEC:-4}
+      VIDEO_MAX_KEYFRAMES: ${VIDEO_MAX_KEYFRAMES:-45}
+      TZ: Asia/Seoul
+    volumes:
+      - ${NAS_PHOTOS_PATH:-./sample-photos}:/photos:ro
+      - ./app-data:/data
+    cpus: 2.0
+    mem_limit: 3500m
+
+  app:
+    image: ghcr.io/${GHCR_OWNER:-your-github-username}/nas-photo-ai-app:${IMAGE_TAG:-latest}
+    container_name: photo-ai-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      ml-worker:
+        condition: service_started
+    ports:
+      - "${APP_PORT:-8765}:8000"
+    environment:
+      DATABASE_URL: postgresql://photoai:${DB_PASSWORD}@db:5432/photoai
+      ML_WORKER_URL: http://ml-worker:8001
+      PHOTOS_ROOT: /photos
+      DATA_DIR: /data
+      APP_PASSWORD: ${APP_PASSWORD:-}
+      INGEST_API_KEY: ${INGEST_API_KEY:-}
+      TZ: Asia/Seoul
+    volumes:
+      - ${NAS_PHOTOS_PATH:-./sample-photos}:/photos:ro
+      - ./app-data:/data
+    mem_limit: 1g

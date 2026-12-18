@@ -1,0 +1,16 @@
+# 로컬 PC 테스트 및 직접 빌드용 오버라이드 파일
+# 실행 예:
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+
+services:
+  ml-worker:
+    image: nas-photo-ai-worker:local
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+
+  app:
+    image: nas-photo-ai-app:local
+    build:
+      context: .
+      dockerfile: backend/Dockerfile

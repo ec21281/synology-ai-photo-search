@@ -1,0 +1,9 @@
+{
+  "name": "NAS AI 사진 검색",
+  "short_name": "Photo AI",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "lang": "ko"
+}
