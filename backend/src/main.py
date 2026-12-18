@@ -1,9 +1,10 @@
+import base64
 from contextlib import asynccontextmanager
 import io
 import logging
 import mimetypes
 import os
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -38,6 +39,8 @@ db = AppDB(settings.database_url)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    os.makedirs(settings.thumbnails_dir, exist_ok=True)
+    os.makedirs(settings.faces_dir, exist_ok=True)
     logger.info("Photo AI Backend started.")
     yield
     db.close()
@@ -46,14 +49,24 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Synology NAS AI Photo Search", lifespan=lifespan)
 
 
-def _resolve_safe_path(root: str, rel_path: str) -> str:
+def _resolve_safe_path(root: str, rel_path: str, must_exist: bool = True) -> str:
     root_abs = os.path.abspath(root)
     target_abs = os.path.abspath(os.path.join(root_abs, rel_path.lstrip("/\\")))
     if os.path.commonpath([root_abs, target_abs]) != root_abs:
         raise HTTPException(status_code=400, detail="Invalid file path.")
-    if not os.path.isfile(target_abs):
+    if must_exist and not os.path.isfile(target_abs):
         raise HTTPException(status_code=404, detail="File not found.")
     return target_abs
+
+
+def _save_b64_asset(root: str, rel_path: Optional[str], b64_data: Optional[str]) -> None:
+    if not rel_path or not b64_data:
+        return
+    abs_path = _resolve_safe_path(root, rel_path, must_exist=False)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    raw = base64.b64decode(b64_data)
+    with open(abs_path, "wb") as f:
+        f.write(raw)
 
 
 # ---------------------- Auth Endpoints ----------------------
@@ -100,11 +113,13 @@ def auth_logout(response: Response):
 
 class SearchRequest(BaseModel):
     query: str = ""
-    mode: Literal["hybrid", "semantic", "filename"] = "hybrid"
+    mode: Literal["hybrid", "semantic", "ocr", "filename"] = "hybrid"
     media_type: Optional[Literal["all", "image", "video"]] = "all"
     date_from: Optional[str] = None
     date_to: Optional[str] = None
     folder: Optional[str] = None
+    location: Optional[str] = None
+    person_ids: list[int] = Field(default_factory=list)
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=60, ge=1, le=200)
 
@@ -120,6 +135,8 @@ async def search_media(req: SearchRequest):
             date_from=req.date_from,
             date_to=req.date_to,
             folder=req.folder,
+            location=req.location,
+            person_ids=req.person_ids,
             page=req.page,
             page_size=req.page_size,
         )
@@ -130,7 +147,22 @@ async def search_media(req: SearchRequest):
             date_from=req.date_from,
             date_to=req.date_to,
             folder=req.folder,
+            location=req.location,
+            person_ids=req.person_ids,
             filename_query=q,
+            page=req.page,
+            page_size=req.page_size,
+        )
+
+    if req.mode == "ocr":
+        return db.search_by_ocr(
+            query_text=q,
+            media_type=mtype,
+            date_from=req.date_from,
+            date_to=req.date_to,
+            folder=req.folder,
+            location=req.location,
+            person_ids=req.person_ids,
             page=req.page,
             page_size=req.page_size,
         )
@@ -152,6 +184,8 @@ async def search_media(req: SearchRequest):
         date_from=req.date_from,
         date_to=req.date_to,
         folder=req.folder,
+        location=req.location,
+        person_ids=req.person_ids,
         page=req.page,
         page_size=req.page_size,
     )
@@ -176,7 +210,9 @@ async def search_by_image(
         )
     except Exception as exc:
         logger.exception("ML worker image embedding error: %s", exc)
-        raise HTTPException(status_code=503, detail="AI 워커 이미지 분석 중 오류가 발생했습니다.") from exc
+        raise HTTPException(
+            status_code=503, detail="AI 워커 이미지 분석 중 오류가 발생했습니다."
+        ) from exc
 
     mtype = None if media_type in (None, "all") else media_type
     return db.search_by_vector(
@@ -204,6 +240,61 @@ def search_similar_media(
         page=page,
         page_size=page_size,
     )
+
+
+# ---------------------- People & Duplicates Endpoints ----------------------
+
+
+@app.get("/api/people", dependencies=[Depends(require_auth)])
+def list_people(include_hidden: bool = Query(default=False)):
+    return {"items": db.list_people(include_hidden=include_hidden)}
+
+
+class UpdatePersonRequest(BaseModel):
+    name: Optional[str] = None
+    is_hidden: Optional[bool] = None
+
+
+@app.patch("/api/people/{person_id}", dependencies=[Depends(require_auth)])
+def update_person(person_id: int, req: UpdatePersonRequest):
+    updated = db.update_person(person_id, name=req.name, is_hidden=req.is_hidden)
+    if not updated:
+        raise HTTPException(status_code=404, detail="인물을 찾을 수 없습니다.")
+    return updated
+
+
+class MergePeopleRequest(BaseModel):
+    target_id: int
+    source_ids: list[int]
+
+
+@app.post("/api/people/merge", dependencies=[Depends(require_auth)])
+def merge_people(req: MergePeopleRequest):
+    moved = db.merge_people(req.target_id, req.source_ids)
+    return {"ok": True, "moved_faces": moved}
+
+
+@app.post("/api/people/cluster", dependencies=[Depends(require_auth)])
+async def cluster_people():
+    try:
+        return await ml_client.cluster_faces()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"얼굴 그룹화 실패: {exc}") from exc
+
+
+@app.get("/api/faces/thumb/{thumb_path:path}", dependencies=[Depends(require_auth)])
+def get_face_thumb(thumb_path: str):
+    abs_path = _resolve_safe_path(settings.faces_dir, thumb_path)
+    return FileResponse(
+        abs_path,
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/api/duplicates", dependencies=[Depends(require_auth)])
+def get_duplicates(limit_groups: int = Query(default=100, ge=1, le=500)):
+    return db.get_duplicates(limit_groups=limit_groups)
 
 
 # ---------------------- Media Serving Endpoints ----------------------
@@ -235,7 +326,6 @@ def get_media_thumbnail(media_id: int, thumb: Optional[str] = Query(default=None
 
 @app.get("/api/media/{media_id}/preview", dependencies=[Depends(require_auth)])
 def get_media_preview(media_id: int):
-    """Browser-friendly image preview (converts HEIC/HEIF on-the-fly to JPEG)."""
     item = db.get_media_item(media_id)
     if not item:
         raise HTTPException(status_code=404, detail="미디어를 찾을 수 없습니다.")
@@ -265,7 +355,6 @@ def get_media_preview(media_id: int):
 
 @app.get("/api/media/{media_id}/stream", dependencies=[Depends(require_auth)])
 def stream_media(media_id: int, request: Request, download: bool = Query(default=False)):
-    """Supports HTTP Range requests for smooth video seeking on desktop and mobile."""
     item = db.get_media_item(media_id)
     if not item:
         raise HTTPException(status_code=404, detail="미디어를 찾을 수 없습니다.")
@@ -347,11 +436,36 @@ async def trigger_scan():
         raise HTTPException(status_code=503, detail=f"AI 워커 연결 실패: {exc}") from exc
 
 
+@app.get("/api/indexer/existing", dependencies=[Depends(require_ingest_key)])
+def get_existing_manifest():
+    return {"items": db.get_existing_manifest()}
+
+
+@app.post("/api/indexer/cluster-faces", dependencies=[Depends(require_ingest_key)])
+async def ingest_cluster_faces():
+    try:
+        return await ml_client.cluster_faces()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"얼굴 그룹화 실패: {exc}") from exc
+
+
+class FaceIngestItem(BaseModel):
+    bbox: list[float]
+    det_score: Optional[float] = None
+    face_thumb: Optional[str] = None
+    face_thumb_b64: Optional[str] = None
+    embedding: list[float]
+
+
 class FrameIngestItem(BaseModel):
     frame_index: int = 0
     timestamp_sec: float = 0.0
     frame_thumb: Optional[str] = None
+    frame_thumb_b64: Optional[str] = None
     embedding: list[float]
+    ocr_text: Optional[str] = None
+    ocr_blocks: list[dict[str, Any]] = Field(default_factory=list)
+    faces: list[FaceIngestItem] = Field(default_factory=list)
 
 
 class MediaIngestItem(BaseModel):
@@ -382,7 +496,14 @@ class BatchIngestRequest(BaseModel):
 
 @app.post("/api/indexer/ingest", dependencies=[Depends(require_ingest_key)])
 def ingest_batch(req: BatchIngestRequest):
-    ids = [db.ingest_media_item(item.model_dump()) for item in req.items]
+    ids: list[int] = []
+    for item in req.items:
+        # Save WebP thumbnails & face crops sent by PC bulk indexer into /data
+        for fr in item.frames:
+            _save_b64_asset(settings.thumbnails_dir, fr.frame_thumb, fr.frame_thumb_b64)
+            for fc in fr.faces:
+                _save_b64_asset(settings.faces_dir, fc.face_thumb, fc.face_thumb_b64)
+        ids.append(db.ingest_media_item(item.model_dump()))
     return {"ingested": len(ids), "ids": ids}
 
 

@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 from typing import Any, Optional
 
 from pgvector import Vector
@@ -31,6 +32,8 @@ class AppDB:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         folder: Optional[str] = None,
+        location: Optional[str] = None,
+        person_ids: Optional[list[int]] = None,
         exclude_id: Optional[int] = None,
     ) -> tuple[list[str], list[Any]]:
         clauses = ["m.index_status = 'done'"]
@@ -48,6 +51,15 @@ class AppDB:
         if folder:
             clauses.append("m.folder_path ILIKE %s")
             params.append(f"%{folder.strip()}%")
+        if location:
+            clauses.append("COALESCE(m.location_text, '') ILIKE %s")
+            params.append(f"%{location.strip()}%")
+        if person_ids:
+            for pid in person_ids:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM faces pf WHERE pf.media_id = m.id AND pf.person_id = %s)"
+                )
+                params.append(pid)
         if exclude_id is not None:
             clauses.append("m.id != %s")
             params.append(exclude_id)
@@ -60,6 +72,8 @@ class AppDB:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         folder: Optional[str] = None,
+        location: Optional[str] = None,
+        person_ids: Optional[list[int]] = None,
         filename_query: Optional[str] = None,
         page: int = 1,
         page_size: int = 60,
@@ -69,6 +83,8 @@ class AppDB:
             date_from=date_from,
             date_to=date_to,
             folder=folder,
+            location=location,
+            person_ids=person_ids,
         )
         if filename_query:
             like = f"%{filename_query.strip()}%"
@@ -82,7 +98,10 @@ class AppDB:
 
         with self.pool.connection() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute(f"SELECT COUNT(*) AS cnt FROM media_items m WHERE {where_sql}", params)
+                cur.execute(
+                    f"SELECT COUNT(*) AS cnt FROM media_items m WHERE {where_sql}",
+                    params,
+                )
                 total = cur.fetchone()["cnt"]
 
                 cur.execute(
@@ -92,13 +111,75 @@ class AppDB:
                         m.width, m.height, m.duration_sec, m.taken_at,
                         m.location_text, m.camera_model, m.thumb_path,
                         0.0 AS matched_timestamp_sec,
-                        NULL::real AS score
+                        NULL::real AS score,
+                        NULL::text AS ocr_snippet
                     FROM media_items m
                     WHERE {where_sql}
                     ORDER BY m.taken_at DESC NULLS LAST, m.id DESC
                     LIMIT %s OFFSET %s
                     """,
                     [*params, page_size, offset],
+                )
+                items = cur.fetchall()
+
+        return {"total": total, "page": page, "page_size": page_size, "items": items}
+
+    def search_by_ocr(
+        self,
+        query_text: str,
+        media_type: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        folder: Optional[str] = None,
+        location: Optional[str] = None,
+        person_ids: Optional[list[int]] = None,
+        page: int = 1,
+        page_size: int = 60,
+    ) -> dict[str, Any]:
+        clauses, filter_params = self._build_filters(
+            media_type=media_type,
+            date_from=date_from,
+            date_to=date_to,
+            folder=folder,
+            location=location,
+            person_ids=person_ids,
+        )
+        like = f"%{query_text.strip()}%"
+        clauses.append("o.full_text ILIKE %s")
+        where_sql = " AND ".join(clauses)
+        offset = (page - 1) * page_size
+
+        with self.pool.connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT m.id) AS cnt
+                    FROM ocr_texts o
+                    JOIN media_items m ON m.id = o.media_id
+                    WHERE {where_sql}
+                    """,
+                    [*filter_params, like],
+                )
+                total = cur.fetchone()["cnt"]
+
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT ON (m.id)
+                        m.id, m.rel_path, m.file_name, m.folder_path, m.media_type,
+                        m.width, m.height, m.duration_sec, m.taken_at,
+                        m.location_text, m.camera_model,
+                        COALESCE(mf.frame_thumb, m.thumb_path) AS thumb_path,
+                        COALESCE(mf.timestamp_sec, 0.0) AS matched_timestamp_sec,
+                        1.0::real AS score,
+                        LEFT(o.full_text, 160) AS ocr_snippet
+                    FROM ocr_texts o
+                    JOIN media_items m ON m.id = o.media_id
+                    LEFT JOIN media_frames mf ON mf.id = o.frame_id
+                    WHERE {where_sql}
+                    ORDER BY m.id, m.taken_at DESC NULLS LAST
+                    LIMIT %s OFFSET %s
+                    """,
+                    [*filter_params, like, page_size, offset],
                 )
                 items = cur.fetchall()
 
@@ -113,6 +194,8 @@ class AppDB:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         folder: Optional[str] = None,
+        location: Optional[str] = None,
+        person_ids: Optional[list[int]] = None,
         exclude_id: Optional[int] = None,
         page: int = 1,
         page_size: int = 60,
@@ -122,21 +205,36 @@ class AppDB:
             date_from=date_from,
             date_to=date_to,
             folder=folder,
+            location=location,
+            person_ids=person_ids,
             exclude_id=exclude_id,
         )
         where_sql = " AND ".join(clauses)
         offset = (page - 1) * page_size
         vec = Vector(embedding)
 
-        boost_sql = "0.0"
+        meta_boost_sql = "0.0"
+        ocr_boost_sql = "0.0"
+        ocr_snippet_sql = "NULL::text"
         boost_params: list[Any] = []
+        snippet_params: list[Any] = []
+
         if hybrid_boost and query_text:
             like = f"%{query_text.strip()}%"
-            boost_sql = (
+            meta_boost_sql = (
                 "CASE WHEN (m.file_name ILIKE %s OR m.folder_path ILIKE %s "
-                "OR COALESCE(m.location_text, '') ILIKE %s) THEN 0.20 ELSE 0.0 END"
+                "OR COALESCE(m.location_text, '') ILIKE %s) THEN 0.22 ELSE 0.0 END"
             )
-            boost_params = [like, like, like]
+            ocr_boost_sql = (
+                "CASE WHEN EXISTS (SELECT 1 FROM ocr_texts o "
+                "WHERE o.media_id = m.id AND o.full_text ILIKE %s) THEN 0.35 ELSE 0.0 END"
+            )
+            ocr_snippet_sql = (
+                "(SELECT LEFT(o.full_text, 140) FROM ocr_texts o "
+                "WHERE o.media_id = m.id AND o.full_text ILIKE %s LIMIT 1)"
+            )
+            boost_params = [like, like, like, like]
+            snippet_params = [like]
 
         with self.pool.connection() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -170,10 +268,12 @@ class AppDB:
                         m.location_text, m.camera_model,
                         COALESCE(bf.frame_thumb, m.thumb_path) AS thumb_path,
                         bf.timestamp_sec AS matched_timestamp_sec,
-                        ROUND((bf.semantic_score + ({boost_sql}))::numeric, 4)::real AS score
+                        ROUND((bf.semantic_score + ({meta_boost_sql}) + ({ocr_boost_sql}))::numeric, 4)::real AS score,
+                        {ocr_snippet_sql} AS ocr_snippet
                     FROM best_frames bf
                     JOIN media_items m ON m.id = bf.media_id
-                    ORDER BY (bf.semantic_score + ({boost_sql})) DESC, m.taken_at DESC NULLS LAST
+                    ORDER BY (bf.semantic_score + ({meta_boost_sql}) + ({ocr_boost_sql})) DESC,
+                             m.taken_at DESC NULLS LAST
                     LIMIT %s OFFSET %s
                     """,
                     [
@@ -181,6 +281,7 @@ class AppDB:
                         *filter_params,
                         vec,
                         *boost_params,
+                        *snippet_params,
                         *boost_params,
                         page_size,
                         offset,
@@ -222,15 +323,26 @@ class AppDB:
                 item["frames"] = cur.fetchall()
 
                 cur.execute(
-                    """
-                    SELECT full_text
-                    FROM ocr_texts
-                    WHERE media_id = %s
-                    """,
+                    "SELECT full_text FROM ocr_texts WHERE media_id = %s ORDER BY id ASC",
                     (media_id,),
                 )
                 ocr_rows = cur.fetchall()
-                item["ocr_text"] = "\n".join(r["full_text"] for r in ocr_rows if r["full_text"])
+                item["ocr_text"] = "\n".join(
+                    r["full_text"] for r in ocr_rows if r["full_text"]
+                )
+
+                cur.execute(
+                    """
+                    SELECT f.id AS face_id, f.person_id, f.face_thumb,
+                           p.name AS person_name
+                    FROM faces f
+                    LEFT JOIN people p ON p.id = f.person_id
+                    WHERE f.media_id = %s
+                    ORDER BY f.det_score DESC NULLS LAST
+                    """,
+                    (media_id,),
+                )
+                item["faces"] = cur.fetchall()
                 return item
 
     def get_primary_embedding(self, media_id: int) -> Optional[list[float]]:
@@ -251,6 +363,188 @@ class AppDB:
                     return None
                 return [float(x) for x in row[0]]
 
+    # ---------------------- People / Faces ----------------------
+
+    def list_people(self, include_hidden: bool = False) -> list[dict[str, Any]]:
+        hidden_clause = "" if include_hidden else "WHERE p.is_hidden = FALSE"
+        with self.pool.connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(
+                    f"""
+                    SELECT
+                        p.id,
+                        p.name,
+                        p.is_hidden,
+                        COUNT(DISTINCT f.media_id) AS photo_count,
+                        COALESCE(cf.face_thumb, MIN(f.face_thumb)) AS cover_face_thumb
+                    FROM people p
+                    JOIN faces f ON f.person_id = p.id
+                    JOIN media_items m ON m.id = f.media_id AND m.index_status = 'done'
+                    LEFT JOIN faces cf ON cf.id = p.cover_face_id
+                    {hidden_clause}
+                    GROUP BY p.id, p.name, p.is_hidden, cf.face_thumb
+                    ORDER BY (p.name IS NOT NULL) DESC, COUNT(DISTINCT f.media_id) DESC, p.id ASC
+                    """
+                )
+                return cur.fetchall()
+
+    def update_person(
+        self, person_id: int, name: Optional[str] = None, is_hidden: Optional[bool] = None
+    ) -> Optional[dict[str, Any]]:
+        updates: list[str] = []
+        params: list[Any] = []
+        if name is not None:
+            cleaned = name.strip() or None
+            updates.append("name = %s")
+            params.append(cleaned)
+        if is_hidden is not None:
+            updates.append("is_hidden = %s")
+            params.append(is_hidden)
+        if not updates:
+            return None
+
+        params.append(person_id)
+        with self.pool.connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(
+                    f"""
+                    UPDATE people
+                    SET {', '.join(updates)}
+                    WHERE id = %s
+                    RETURNING id, name, is_hidden
+                    """,
+                    params,
+                )
+                row = cur.fetchone()
+            conn.commit()
+            return row
+
+    def merge_people(self, target_id: int, source_ids: list[int]) -> int:
+        clean_sources = [sid for sid in set(source_ids) if sid != target_id]
+        if not clean_sources:
+            return 0
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE faces SET person_id = %s WHERE person_id = ANY(%s)",
+                    (target_id, clean_sources),
+                )
+                moved = cur.rowcount
+                cur.execute("DELETE FROM people WHERE id = ANY(%s)", (clean_sources,))
+            conn.commit()
+            return moved
+
+    # ---------------------- Duplicates ----------------------
+
+    def get_duplicates(self, limit_groups: int = 100) -> dict[str, Any]:
+        with self.pool.connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                # 1. Exact duplicates (identical SHA-256)
+                cur.execute(
+                    """
+                    WITH dup_hashes AS (
+                        SELECT sha256, COUNT(*) AS cnt, SUM(file_size) - MIN(file_size) AS wasted_bytes
+                        FROM media_items
+                        WHERE index_status = 'done' AND sha256 IS NOT NULL
+                        GROUP BY sha256
+                        HAVING COUNT(*) > 1
+                        ORDER BY wasted_bytes DESC
+                        LIMIT %s
+                    )
+                    SELECT
+                        d.sha256, d.wasted_bytes,
+                        m.id, m.rel_path, m.file_name, m.folder_path, m.media_type,
+                        m.file_size, m.width, m.height, m.taken_at, m.thumb_path
+                    FROM dup_hashes d
+                    JOIN media_items m ON m.sha256 = d.sha256 AND m.index_status = 'done'
+                    ORDER BY d.wasted_bytes DESC, d.sha256, m.rel_path ASC
+                    """,
+                    (limit_groups,),
+                )
+                exact_rows = cur.fetchall()
+
+                exact_map: dict[str, dict[str, Any]] = {}
+                exact_media_ids: set[int] = set()
+                for r in exact_rows:
+                    key = r["sha256"]
+                    exact_media_ids.add(r["id"])
+                    if key not in exact_map:
+                        exact_map[key] = {
+                            "group_key": key[:12],
+                            "kind": "exact",
+                            "wasted_bytes": r["wasted_bytes"],
+                            "items": [],
+                        }
+                    exact_map[key]["items"].append(
+                        {
+                            "id": r["id"],
+                            "rel_path": r["rel_path"],
+                            "file_name": r["file_name"],
+                            "folder_path": r["folder_path"],
+                            "media_type": r["media_type"],
+                            "file_size": r["file_size"],
+                            "width": r["width"],
+                            "height": r["height"],
+                            "taken_at": r["taken_at"],
+                            "thumb_path": r["thumb_path"],
+                        }
+                    )
+
+                # 2. Visually near-identical duplicates (same pHash, different SHA-256)
+                cur.execute(
+                    """
+                    WITH dup_phash AS (
+                        SELECT phash
+                        FROM media_items
+                        WHERE index_status = 'done' AND phash IS NOT NULL
+                        GROUP BY phash
+                        HAVING COUNT(DISTINCT COALESCE(sha256, id::text)) > 1
+                        LIMIT %s
+                    )
+                    SELECT
+                        d.phash,
+                        m.id, m.rel_path, m.file_name, m.folder_path, m.media_type,
+                        m.file_size, m.width, m.height, m.taken_at, m.thumb_path
+                    FROM dup_phash d
+                    JOIN media_items m ON m.phash = d.phash AND m.index_status = 'done'
+                    ORDER BY d.phash, m.file_size DESC
+                    """,
+                    (limit_groups,),
+                )
+                sim_rows = cur.fetchall()
+
+                sim_map: dict[str, dict[str, Any]] = {}
+                for r in sim_rows:
+                    key = r["phash"]
+                    if key not in sim_map:
+                        sim_map[key] = {
+                            "group_key": key,
+                            "kind": "similar",
+                            "wasted_bytes": 0,
+                            "items": [],
+                        }
+                    sim_map[key]["items"].append(
+                        {
+                            "id": r["id"],
+                            "rel_path": r["rel_path"],
+                            "file_name": r["file_name"],
+                            "folder_path": r["folder_path"],
+                            "media_type": r["media_type"],
+                            "file_size": r["file_size"],
+                            "width": r["width"],
+                            "height": r["height"],
+                            "taken_at": r["taken_at"],
+                            "thumb_path": r["thumb_path"],
+                        }
+                    )
+
+        return {
+            "exact_groups": list(exact_map.values()),
+            "similar_groups": list(sim_map.values()),
+        }
+
+    # ---------------------- Stats & PC Worker Ingest ----------------------
+
     def get_stats(self) -> dict[str, Any]:
         with self.pool.connection() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -260,7 +554,9 @@ class AppDB:
                         COUNT(*) FILTER (WHERE index_status = 'done' AND media_type = 'image') AS indexed_images,
                         COUNT(*) FILTER (WHERE index_status = 'done' AND media_type = 'video') AS indexed_videos,
                         COUNT(*) FILTER (WHERE index_status = 'error') AS error_files,
-                        COUNT(*) FILTER (WHERE index_status = 'pending') AS pending_files
+                        COUNT(*) FILTER (WHERE index_status = 'pending') AS pending_files,
+                        (SELECT COUNT(*) FROM ocr_texts) AS ocr_entries,
+                        (SELECT COUNT(*) FROM people WHERE is_hidden = FALSE) AS people_count
                     FROM media_items
                     """
                 )
@@ -279,8 +575,23 @@ class AppDB:
 
         return {**counts, "recent_jobs": recent_jobs}
 
+    def get_existing_manifest(self) -> dict[str, list[Any]]:
+        """Returns {rel_path: [mtime_epoch, file_size, index_status, model_version]} for PC indexer resume."""
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT rel_path, mtime_epoch, file_size, index_status, model_version
+                    FROM media_items
+                    WHERE index_status != 'deleted'
+                    """
+                )
+                return {
+                    row[0]: [row[1], row[2], row[3], row[4]] for row in cur.fetchall()
+                }
+
     def ingest_media_item(self, payload: dict[str, Any]) -> int:
-        """Upserts a media item and its frame embeddings sent by an external PC bulk indexer."""
+        """Upserts full media item (embeddings + OCR + faces) sent by PC bulk indexer."""
         taken_at = payload.get("taken_at")
         if isinstance(taken_at, str) and taken_at:
             taken_at = datetime.fromisoformat(taken_at.replace("Z", "+00:00"))
@@ -350,11 +661,15 @@ class AppDB:
                 media_id = cur.fetchone()[0]
 
                 cur.execute("DELETE FROM media_frames WHERE media_id = %s", (media_id,))
+                cur.execute("DELETE FROM ocr_texts WHERE media_id = %s", (media_id,))
+                cur.execute("DELETE FROM faces WHERE media_id = %s", (media_id,))
+
                 for fr in payload.get("frames", []):
                     cur.execute(
                         """
                         INSERT INTO media_frames (media_id, frame_index, timestamp_sec, frame_thumb, embedding)
                         VALUES (%s, %s, %s, %s, %s)
+                        RETURNING id
                         """,
                         (
                             media_id,
@@ -364,5 +679,37 @@ class AppDB:
                             Vector(fr["embedding"]),
                         ),
                     )
+                    frame_id = cur.fetchone()[0]
+
+                    ocr_text = (fr.get("ocr_text") or "").strip()
+                    if ocr_text:
+                        cur.execute(
+                            """
+                            INSERT INTO ocr_texts (media_id, frame_id, full_text, blocks_json)
+                            VALUES (%s, %s, %s, %s::jsonb)
+                            """,
+                            (
+                                media_id,
+                                frame_id,
+                                ocr_text,
+                                json.dumps(fr.get("ocr_blocks") or [], ensure_ascii=False),
+                            ),
+                        )
+
+                    for fc in fr.get("faces") or []:
+                        cur.execute(
+                            """
+                            INSERT INTO faces (media_id, frame_id, bbox_json, det_score, face_thumb, embedding)
+                            VALUES (%s, %s, %s::jsonb, %s, %s, %s)
+                            """,
+                            (
+                                media_id,
+                                frame_id,
+                                json.dumps(fc["bbox"]),
+                                fc.get("det_score"),
+                                fc.get("face_thumb"),
+                                Vector(fc["embedding"]),
+                            ),
+                        )
             conn.commit()
             return media_id

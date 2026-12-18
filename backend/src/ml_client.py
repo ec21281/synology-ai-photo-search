@@ -36,5 +36,11 @@ class MLWorkerClient:
             resp.raise_for_status()
             return resp.json()
 
+    async def cluster_faces(self) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            resp = await client.post(f"{self.base_url}/cluster-faces")
+            resp.raise_for_status()
+            return resp.json()
+
 
 ml_client = MLWorkerClient(settings.ml_worker_url)

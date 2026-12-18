@@ -16,6 +16,10 @@ class AppSettings:
     def thumbnails_dir(self) -> str:
         return os.path.join(self.data_dir, "thumbnails")
 
+    @property
+    def faces_dir(self) -> str:
+        return os.path.join(self.data_dir, "faces")
+
 
 def load_settings() -> AppSettings:
     return AppSettings(

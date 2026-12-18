@@ -12,6 +12,7 @@ from PIL import Image
 from tokenizers import Tokenizer
 
 from .config import WorkerSettings
+from .face_engine import resolve_ort_providers
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ class Siglip2Embedder:
     def _ensure_vision_loaded(self) -> ort.InferenceSession:
         if self._vision_session is None:
             model_path = self._download_onnx_with_external_data("vision_model")
-            providers = ["CPUExecutionProvider"]
+            providers = resolve_ort_providers(self.settings.device)
             self._vision_session = ort.InferenceSession(
                 model_path,
                 sess_options=self._build_session_options(),
@@ -165,7 +166,7 @@ class Siglip2Embedder:
 
         if self._text_session is None:
             model_path = self._download_onnx_with_external_data("text_model")
-            providers = ["CPUExecutionProvider"]
+            providers = resolve_ort_providers(self.settings.device)
             self._text_session = ort.InferenceSession(
                 model_path,
                 sess_options=self._build_session_options(),

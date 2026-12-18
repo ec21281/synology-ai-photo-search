@@ -2,8 +2,9 @@ from datetime import datetime
 import logging
 import os
 import threading
-from typing import Optional
+from typing import Any, Optional
 
+from .clustering import cluster_unassigned_faces
 from .config import (
     IGNORED_DIR_NAMES,
     IGNORED_FILE_PREFIXES,
@@ -13,7 +14,9 @@ from .config import (
 )
 from .db import WorkerDB
 from .embedder import Siglip2Embedder
+from .face_engine import DetectedFace, FaceEngine
 from .media_processor import process_image_file, process_video_file
+from .ocr_engine import KoreanOcrEngine
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +35,11 @@ def _is_within_schedule_window(window: str) -> bool:
         end_mins = eh * 60 + em
         if start_mins <= end_mins:
             return start_mins <= now_mins <= end_mins
-        # Overnight window (e.g. 23:00-06:00)
         return now_mins >= start_mins or now_mins <= end_mins
     except Exception:
-        logger.warning("Invalid INDEX_SCHEDULE_WINDOW='%s', defaulting to always allow.", window)
+        logger.warning(
+            "Invalid INDEX_SCHEDULE_WINDOW='%s', defaulting to always allow.", window
+        )
         return True
 
 
@@ -45,10 +49,14 @@ class MediaScanner:
         settings: WorkerSettings,
         db: WorkerDB,
         embedder: Siglip2Embedder,
+        ocr_engine: KoreanOcrEngine,
+        face_engine: FaceEngine,
     ) -> None:
         self.settings = settings
         self.db = db
         self.embedder = embedder
+        self.ocr_engine = ocr_engine
+        self.face_engine = face_engine
         self._scan_lock = threading.Lock()
 
         self.is_scanning: bool = False
@@ -61,7 +69,7 @@ class MediaScanner:
         self.last_scan_finished_at: Optional[str] = None
         self.last_error: Optional[str] = None
 
-    def status_dict(self) -> dict:
+    def status_dict(self) -> dict[str, Any]:
         return {
             "is_scanning": self.is_scanning,
             "current_file": self.current_file,
@@ -75,11 +83,12 @@ class MediaScanner:
             "model_version": self.settings.model_version,
             "vision_model_loaded": self.embedder.is_vision_loaded,
             "text_model_loaded": self.embedder.is_text_loaded,
+            "ocr_model_loaded": self.ocr_engine.is_loaded,
+            "face_model_loaded": self.face_engine.is_loaded,
             "schedule_window": self.settings.index_schedule_window or "always",
         }
 
     def _discover_files(self) -> list[tuple[str, str, str]]:
-        """Returns list of (abs_path, rel_path_posix, media_type)."""
         root = self.settings.photos_root
         if not os.path.isdir(root):
             logger.warning("PHOTOS_ROOT does not exist: %s", root)
@@ -87,9 +96,10 @@ class MediaScanner:
 
         results: list[tuple[str, str, str]] = []
         for dirpath, dirnames, filenames in os.walk(root):
-            # Prune Synology metadata and hidden folders in-place
             dirnames[:] = sorted(
-                d for d in dirnames if d not in IGNORED_DIR_NAMES and not d.startswith(".")
+                d
+                for d in dirnames
+                if d not in IGNORED_DIR_NAMES and not d.startswith(".")
             )
             for fname in sorted(filenames):
                 if fname.startswith(IGNORED_FILE_PREFIXES):
@@ -110,7 +120,9 @@ class MediaScanner:
     def trigger_scan_async(self, force: bool = False) -> bool:
         if self.is_scanning:
             return False
-        if not force and not _is_within_schedule_window(self.settings.index_schedule_window):
+        if not force and not _is_within_schedule_window(
+            self.settings.index_schedule_window
+        ):
             logger.info(
                 "Skipping scheduled scan outside INDEX_SCHEDULE_WINDOW (%s).",
                 self.settings.index_schedule_window,
@@ -138,6 +150,7 @@ class MediaScanner:
             self.failed_count = 0
 
             os.makedirs(self.settings.thumbnails_dir, exist_ok=True)
+            os.makedirs(self.settings.faces_dir, exist_ok=True)
             job_id = self.db.create_job(worker_type="nas")
 
             discovered = self._discover_files()
@@ -145,7 +158,11 @@ class MediaScanner:
             existing = self.db.get_existing_media_map()
             seen_paths: set[str] = set()
 
-            logger.info("Scan started: %d media files discovered.", self.total_candidates)
+            logger.info(
+                "Scan started: %d media files discovered (model=%s).",
+                self.total_candidates,
+                self.settings.model_version,
+            )
 
             for abs_path, rel_path, mtype in discovered:
                 seen_paths.add(rel_path)
@@ -192,16 +209,40 @@ class MediaScanner:
                             max_keyframes=self.settings.video_max_keyframes,
                         )
 
-                    frame_embeddings: list[tuple[int, float, str, list[float]]] = []
+                    frame_records: list[
+                        tuple[int, float, str, list[float], str, list[dict[str, Any]], list[DetectedFace]]
+                    ] = []
                     for fr in processed.frames:
                         emb = self.embedder.encode_image(fr.image)
-                        frame_embeddings.append(
-                            (fr.frame_index, fr.timestamp_sec, fr.thumb_rel_path, emb)
+
+                        # Run OCR + Face on all images, and every 2nd keyframe of videos
+                        run_extra = mtype == "image" or (fr.frame_index % 2 == 0)
+                        ocr_text = ""
+                        ocr_blocks: list[dict[str, Any]] = []
+                        faces: list[DetectedFace] = []
+                        if run_extra:
+                            ocr_text, ocr_blocks = self.ocr_engine.extract_text(fr.image)
+                            faces = self.face_engine.detect_faces(
+                                fr.image,
+                                media_key=f"{rel_path}:{fr.frame_index}",
+                                save_to_disk=True,
+                            )
+
+                        frame_records.append(
+                            (
+                                fr.frame_index,
+                                fr.timestamp_sec,
+                                fr.thumb_rel_path,
+                                emb,
+                                ocr_text,
+                                ocr_blocks,
+                                faces,
+                            )
                         )
 
-                    self.db.upsert_media_with_embeddings(
+                    self.db.upsert_media_full(
                         media=processed,
-                        frame_embeddings=frame_embeddings,
+                        frame_records=frame_records,
                         model_version=self.settings.model_version,
                     )
                     self.indexed_count += 1
@@ -220,13 +261,16 @@ class MediaScanner:
                 finally:
                     self.processed_count += 1
 
-            # Mark removed files as deleted in DB (originals are never touched)
             missing = [
-                p for p, info in existing.items() if p not in seen_paths and info[3] != "deleted"
+                p
+                for p, info in existing.items()
+                if p not in seen_paths and info[3] != "deleted"
             ]
             deleted_count = self.db.mark_missing_deleted(missing)
-            if deleted_count:
-                logger.info("Marked %d removed files as deleted in DB.", deleted_count)
+
+            cluster_info = {}
+            if self.indexed_count > 0 and self.settings.enable_faces:
+                cluster_info = cluster_unassigned_faces(self.db)
 
             self.db.finish_job(
                 job_id=job_id,
@@ -235,7 +279,7 @@ class MediaScanner:
                 indexed=self.indexed_count,
                 skipped=self.skipped_count,
                 failed=self.failed_count,
-                message=f"deleted={deleted_count}",
+                message=f"deleted={deleted_count} cluster={cluster_info}",
             )
             logger.info(
                 "Scan finished: indexed=%d, skipped=%d, failed=%d",

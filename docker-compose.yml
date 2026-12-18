@@ -1,3 +1,5 @@
+version: "2.4"
+
 services:
   db:
     image: pgvector/pgvector:pg16
@@ -30,6 +32,9 @@ services:
       DATA_DIR: /data
       SIGLIP_MODEL_REPO: ${SIGLIP_MODEL_REPO:-onnx-community/siglip2-base-patch16-256-ONNX}
       SIGLIP_PRECISION: ${SIGLIP_PRECISION:-int8}
+      ENABLE_OCR: ${ENABLE_OCR:-true}
+      ENABLE_FACES: ${ENABLE_FACES:-true}
+      FACE_MODEL_PACK: ${FACE_MODEL_PACK:-buffalo_s}
       OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
       IDLE_UNLOAD_SECONDS: ${IDLE_UNLOAD_SECONDS:-300}
       SCAN_INTERVAL_SECONDS: ${SCAN_INTERVAL_SECONDS:-600}
@@ -40,7 +45,6 @@ services:
     volumes:
       - ${NAS_PHOTOS_PATH:-./sample-photos}:/photos:ro
       - ./app-data:/data
-    cpus: 2.0
     mem_limit: 3500m
 
   app:

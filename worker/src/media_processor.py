@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import logging
 import os
@@ -11,6 +12,8 @@ from typing import Optional
 import imagehash
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
+
+from .geo import reverse_geocode_offline
 
 register_heif_opener()
 
@@ -23,6 +26,7 @@ class ProcessedFrame:
     timestamp_sec: float
     image: Image.Image
     thumb_rel_path: str
+    thumb_webp_bytes: bytes
 
 
 @dataclass
@@ -41,6 +45,7 @@ class ProcessedMedia:
     taken_at: Optional[datetime]
     gps_lat: Optional[float]
     gps_lon: Optional[float]
+    location_text: Optional[str]
     camera_model: Optional[str]
     thumb_path: str
     frames: list[ProcessedFrame]
@@ -82,7 +87,9 @@ def _parse_exif_datetime(raw: Optional[str]) -> Optional[datetime]:
     return None
 
 
-def _extract_image_exif(img: Image.Image) -> tuple[Optional[datetime], Optional[float], Optional[float], Optional[str]]:
+def _extract_image_exif(
+    img: Image.Image,
+) -> tuple[Optional[datetime], Optional[float], Optional[float], Optional[str]]:
     taken_at: Optional[datetime] = None
     gps_lat: Optional[float] = None
     gps_lon: Optional[float] = None
@@ -96,7 +103,11 @@ def _extract_image_exif(img: Image.Image) -> tuple[Optional[datetime], Optional[
         make = str(exif.get(271, "")).strip().rstrip("\x00")
         model = str(exif.get(272, "")).strip().rstrip("\x00")
         if model:
-            camera_model = model if (not make or model.lower().startswith(make.lower())) else f"{make} {model}"
+            camera_model = (
+                model
+                if (not make or model.lower().startswith(make.lower()))
+                else f"{make} {model}"
+            )
 
         exif_ifd = exif.get_ifd(34665) or {}
         dt_str = exif_ifd.get(36867) or exif_ifd.get(36868) or exif.get(306)
@@ -112,23 +123,35 @@ def _extract_image_exif(img: Image.Image) -> tuple[Optional[datetime], Optional[
     return taken_at, gps_lat, gps_lon, camera_model
 
 
-def _save_webp_thumbnail(img: Image.Image, thumbs_root: str, key: str, max_edge: int = 480) -> str:
+def _build_webp_thumbnail(
+    img: Image.Image,
+    thumbs_root: Optional[str],
+    key: str,
+    max_edge: int = 480,
+) -> tuple[str, bytes]:
     digest = hashlib.md5(key.encode("utf-8")).hexdigest()
     sub = digest[:2]
     rel_thumb = f"{sub}/{digest}.webp"
-    abs_thumb = os.path.join(thumbs_root, sub, f"{digest}.webp")
-    os.makedirs(os.path.dirname(abs_thumb), exist_ok=True)
 
     thumb = img.convert("RGB")
     thumb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-    thumb.save(abs_thumb, format="WEBP", quality=82, method=4)
-    return rel_thumb
+    buf = io.BytesIO()
+    thumb.save(buf, format="WEBP", quality=82, method=4)
+    webp_bytes = buf.getvalue()
+
+    if thumbs_root:
+        abs_thumb = os.path.join(thumbs_root, sub, f"{digest}.webp")
+        os.makedirs(os.path.dirname(abs_thumb), exist_ok=True)
+        with open(abs_thumb, "wb") as f:
+            f.write(webp_bytes)
+
+    return rel_thumb, webp_bytes
 
 
 def process_image_file(
     abs_path: str,
     rel_path: str,
-    thumbs_root: str,
+    thumbs_root: Optional[str],
     file_size: int,
     mtime_epoch: int,
 ) -> ProcessedMedia:
@@ -138,19 +161,18 @@ def process_image_file(
         img = ImageOps.exif_transpose(raw_img).convert("RGB")
         width, height = img.size
         phash = str(imagehash.phash(img))
-        thumb_rel = _save_webp_thumbnail(img, thumbs_root, f"{rel_path}:0")
+        thumb_rel, thumb_bytes = _build_webp_thumbnail(img, thumbs_root, f"{rel_path}:0")
         frame_img = img.copy()
 
     if taken_at is None:
         taken_at = datetime.fromtimestamp(mtime_epoch, tz=timezone.utc)
 
-    folder_path = os.path.dirname(rel_path)
-    file_name = os.path.basename(rel_path)
+    location_text = reverse_geocode_offline(gps_lat, gps_lon)
 
     return ProcessedMedia(
         rel_path=rel_path,
-        file_name=file_name,
-        folder_path=folder_path,
+        file_name=os.path.basename(rel_path),
+        folder_path=os.path.dirname(rel_path),
         media_type="image",
         file_size=file_size,
         mtime_epoch=mtime_epoch,
@@ -162,6 +184,7 @@ def process_image_file(
         taken_at=taken_at,
         gps_lat=gps_lat,
         gps_lon=gps_lon,
+        location_text=location_text,
         camera_model=camera_model,
         thumb_path=thumb_rel,
         frames=[
@@ -170,12 +193,15 @@ def process_image_file(
                 timestamp_sec=0.0,
                 image=frame_img,
                 thumb_rel_path=thumb_rel,
+                thumb_webp_bytes=thumb_bytes,
             )
         ],
     )
 
 
-def _probe_video(abs_path: str) -> tuple[Optional[int], Optional[int], float, Optional[datetime]]:
+def _probe_video(
+    abs_path: str,
+) -> tuple[Optional[int], Optional[int], float, Optional[datetime]]:
     cmd = [
         "ffprobe",
         "-v",
@@ -215,7 +241,7 @@ def _probe_video(abs_path: str) -> tuple[Optional[int], Optional[int], float, Op
 def process_video_file(
     abs_path: str,
     rel_path: str,
-    thumbs_root: str,
+    thumbs_root: Optional[str],
     file_size: int,
     mtime_epoch: int,
     interval_sec: float,
@@ -277,7 +303,7 @@ def process_video_file(
             with Image.open(fpath) as im:
                 rgb = im.convert("RGB")
                 ts = round(idx * effective_step, 2)
-                frame_thumb = _save_webp_thumbnail(
+                frame_thumb, frame_bytes = _build_webp_thumbnail(
                     rgb, thumbs_root, f"{rel_path}:{idx}"
                 )
                 frames.append(
@@ -286,6 +312,7 @@ def process_video_file(
                         timestamp_sec=ts,
                         image=rgb.copy(),
                         thumb_rel_path=frame_thumb,
+                        thumb_webp_bytes=frame_bytes,
                     )
                 )
 
@@ -310,6 +337,7 @@ def process_video_file(
         taken_at=taken_at,
         gps_lat=None,
         gps_lon=None,
+        location_text=None,
         camera_model=None,
         thumb_path=cover_thumb,
         frames=frames,
