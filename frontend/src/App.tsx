@@ -30,6 +30,7 @@ import {
   searchByImage,
   searchMedia,
   searchSimilar,
+  triggerScan,
 } from "./api";
 
 function formatDuration(sec: number | null): string {
