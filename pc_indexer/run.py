@@ -201,7 +201,7 @@ def main() -> None:
             prev = existing_map.get(rel_path)
             if (
                 prev is not None
-                and prev[0] == mtime_epoch
+                and abs(prev[0] - mtime_epoch) <= 2
                 and prev[1] == file_size
                 and prev[2] == "done"
                 and prev[3] == pc_settings.model_version

@@ -179,12 +179,13 @@ class WorkerDB:
             conn.commit()
             return media_id
 
-    def get_unassigned_faces(self) -> list[tuple[int, np.ndarray]]:
+    def get_unassigned_faces(self) -> list[tuple[int, int, np.ndarray]]:
+        """Returns list of (face_id, media_id, embedding)."""
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT f.id, f.embedding
+                    SELECT f.id, f.media_id, f.embedding
                     FROM faces f
                     JOIN media_items m ON m.id = f.media_id
                     WHERE f.person_id IS NULL
@@ -193,7 +194,9 @@ class WorkerDB:
                     ORDER BY f.id ASC
                     """
                 )
-                return [(row[0], _vec_to_numpy(row[1])) for row in cur.fetchall()]
+                return [
+                    (row[0], row[1], _vec_to_numpy(row[2])) for row in cur.fetchall()
+                ]
 
     def get_people_centroids(self) -> list[tuple[int, np.ndarray]]:
         with self.pool.connection() as conn:
@@ -211,20 +214,46 @@ class WorkerDB:
                 )
                 return [(row[0], _vec_to_numpy(row[1])) for row in cur.fetchall()]
 
-    def create_person(self, cover_face_id: int) -> int:
+    def cleanup_empty_people(self) -> int:
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO people (cover_face_id)
-                    VALUES (%s)
-                    RETURNING id
-                    """,
-                    (cover_face_id,),
+                    DELETE FROM people p
+                    WHERE p.name IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM faces f WHERE f.person_id = p.id
+                      )
+                    """
                 )
-                pid = cur.fetchone()[0]
+                deleted = cur.rowcount
             conn.commit()
-            return pid
+            return deleted
+
+    def create_people_and_assign_batch(
+        self, clusters: list[tuple[int, list[int]]]
+    ) -> tuple[int, int]:
+        """Creates people rows and assigns all face_ids in a SINGLE fast transaction."""
+        if not clusters:
+            return 0, 0
+        all_assignments: list[tuple[int, int]] = []
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                for cover_face_id, face_ids in clusters:
+                    cur.execute(
+                        "INSERT INTO people (cover_face_id) VALUES (%s) RETURNING id",
+                        (cover_face_id,),
+                    )
+                    person_id = cur.fetchone()[0]
+                    for fid in face_ids:
+                        all_assignments.append((person_id, fid))
+
+                cur.executemany(
+                    "UPDATE faces SET person_id = %s WHERE id = %s",
+                    all_assignments,
+                )
+            conn.commit()
+        return len(clusters), len(all_assignments)
 
     def assign_faces_to_people(self, assignments: list[tuple[int, int]]) -> None:
         if not assignments:

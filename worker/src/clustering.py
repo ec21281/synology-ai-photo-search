@@ -1,5 +1,6 @@
 import logging
 import random
+import threading
 
 import numpy as np
 
@@ -9,29 +10,34 @@ logger = logging.getLogger(__name__)
 
 # ArcFace L2-normalized cosine thresholds
 EXISTING_PERSON_MIN_SIM = 0.52
-EDGE_MIN_SIM = 0.56
+EDGE_MIN_SIM = 0.57
 TOP_K_NEIGHBORS = 30
 CHUNK_SIZE = 512
 CW_ITERATIONS = 20
-MIN_CLUSTER_SIZE = 2
+# Require a person to appear across at least 3 distinct photos/videos
+# so random passersby in a single video clip don't flood the People tab.
+MIN_DISTINCT_MEDIA = 3
+
+_cluster_lock = threading.Lock()
 
 
 def _chinese_whispers_cluster(
     mat: np.ndarray,
+    media_ids: list[int],
     edge_min_sim: float = EDGE_MIN_SIM,
     top_k: int = TOP_K_NEIGHBORS,
     iterations: int = CW_ITERATIONS,
 ) -> list[tuple[int, list[int]]]:
     """
     Memory-bounded face clustering via chunked Top-K cosine graph + Chinese Whispers.
-    Uses < 300MB RAM even for 50,000+ faces (unlike N x N DBSCAN which OOMs on NAS).
-    Returns list of (representative_index, member_indices) for clusters of size >= MIN_CLUSTER_SIZE.
+    Uses < 300MB RAM even for 50,000+ faces.
+    Returns list of (representative_index, member_indices) for clusters appearing in
+    at least MIN_DISTINCT_MEDIA separate photos/videos.
     """
     n = mat.shape[0]
-    if n < MIN_CLUSTER_SIZE:
+    if n < MIN_DISTINCT_MEDIA:
         return []
 
-    # Build bounded symmetric Top-K adjacency lists in small row chunks
     adj: list[dict[int, float]] = [{} for _ in range(n)]
     k_limit = min(top_k + 1, n)
 
@@ -57,7 +63,6 @@ def _chinese_whispers_cluster(
                     if u not in adj[c] or w > adj[c][u]:
                         adj[c][u] = w
 
-    # Run Chinese Whispers iterations on nodes that have at least 1 neighbor
     labels = list(range(n))
     active_nodes = [i for i in range(n) if adj[i]]
     rng = random.Random(42)
@@ -83,84 +88,93 @@ def _chinese_whispers_cluster(
 
     results: list[tuple[int, list[int]]] = []
     for members in groups.values():
-        if len(members) < MIN_CLUSTER_SIZE:
+        distinct_media = {media_ids[u] for u in members}
+        if len(distinct_media) < MIN_DISTINCT_MEDIA:
             continue
-        # Pick the most central face (highest sum of edge weights) as cover thumbnail
         rep = max(members, key=lambda u: sum(adj[u].values()))
         results.append((rep, members))
 
-    results.sort(key=lambda item: len(item[1]), reverse=True)
+    results.sort(key=lambda item: len({media_ids[u] for u in item[1]}), reverse=True)
     return results
 
 
 def cluster_unassigned_faces(db: WorkerDB) -> dict[str, int]:
     """
-    1) Assigns new unassigned faces to existing people if cosine similarity >= 0.52.
-    2) Runs low-memory chunked Chinese Whispers on remaining faces to discover new people.
+    1) Removes any orphan/empty unnamed people rows from previous interrupted runs.
+    2) Assigns unassigned faces to existing people if cosine similarity >= 0.52.
+    3) Runs low-memory chunked Chinese Whispers on remaining faces and commits in 1 transaction.
     """
-    unassigned = db.get_unassigned_faces()
-    if not unassigned:
-        return {"matched_existing": 0, "new_people": 0, "clustered_faces": 0}
+    if not _cluster_lock.acquire(blocking=False):
+        logger.info("Face clustering already running; skipping duplicate request.")
+        return {"matched_existing": 0, "new_people": 0, "clustered_faces": 0, "already_running": 1}
 
-    logger.info("Starting memory-safe face clustering for %d unassigned faces...", len(unassigned))
+    try:
+        cleaned = db.cleanup_empty_people()
+        if cleaned:
+            logger.info("Cleaned up %d empty/orphan unnamed people rows.", cleaned)
 
-    centroids = db.get_people_centroids()
-    matched_existing = 0
-    remaining: list[tuple[int, np.ndarray]] = []
+        unassigned = db.get_unassigned_faces()
+        if not unassigned:
+            return {"matched_existing": 0, "new_people": 0, "clustered_faces": 0, "cleaned_orphans": cleaned}
 
-    if centroids:
-        person_ids = [c[0] for c in centroids]
-        centroid_mat = np.vstack([c[1] for c in centroids]).astype(np.float32)
-        norms = np.linalg.norm(centroid_mat, axis=1, keepdims=True)
-        centroid_mat = centroid_mat / np.clip(norms, 1e-12, None)
+        logger.info("Starting fast face clustering for %d unassigned faces...", len(unassigned))
 
-        assignments: list[tuple[int, int]] = []
-        for face_id, vec in unassigned:
-            v = np.asarray(vec, dtype=np.float32)
-            v = v / max(float(np.linalg.norm(v)), 1e-12)
-            sims = centroid_mat @ v
-            best_idx = int(np.argmax(sims))
-            if float(sims[best_idx]) >= EXISTING_PERSON_MIN_SIM:
-                assignments.append((face_id, person_ids[best_idx]))
-            else:
-                remaining.append((face_id, v))
+        centroids = db.get_people_centroids()
+        matched_existing = 0
+        remaining: list[tuple[int, int, np.ndarray]] = []  # (face_id, media_id, norm_vec)
 
-        if assignments:
-            db.assign_faces_to_people(assignments)
-            matched_existing = len(assignments)
-    else:
-        for face_id, vec in unassigned:
-            v = np.asarray(vec, dtype=np.float32)
-            v = v / max(float(np.linalg.norm(v)), 1e-12)
-            remaining.append((face_id, v))
+        if centroids:
+            person_ids = [c[0] for c in centroids]
+            centroid_mat = np.vstack([c[1] for c in centroids]).astype(np.float32)
+            norms = np.linalg.norm(centroid_mat, axis=1, keepdims=True)
+            centroid_mat = centroid_mat / np.clip(norms, 1e-12, None)
 
-    new_people = 0
-    clustered_faces = 0
+            assignments: list[tuple[int, int]] = []
+            for face_id, media_id, vec in unassigned:
+                v = np.asarray(vec, dtype=np.float32)
+                v = v / max(float(np.linalg.norm(v)), 1e-12)
+                sims = centroid_mat @ v
+                best_idx = int(np.argmax(sims))
+                if float(sims[best_idx]) >= EXISTING_PERSON_MIN_SIM:
+                    assignments.append((face_id, person_ids[best_idx]))
+                else:
+                    remaining.append((face_id, media_id, v))
 
-    if len(remaining) >= MIN_CLUSTER_SIZE:
-        mat = np.vstack([r[1] for r in remaining]).astype(np.float32)
-        clusters = _chinese_whispers_cluster(mat)
-        all_assignments: list[tuple[int, int]] = []
+            if assignments:
+                db.assign_faces_to_people(assignments)
+                matched_existing = len(assignments)
+        else:
+            for face_id, media_id, vec in unassigned:
+                v = np.asarray(vec, dtype=np.float32)
+                v = v / max(float(np.linalg.norm(v)), 1e-12)
+                remaining.append((face_id, media_id, v))
 
-        for rep_idx, member_indices in clusters:
-            cover_face_id = remaining[rep_idx][0]
-            person_id = db.create_person(cover_face_id=cover_face_id)
-            for idx in member_indices:
-                all_assignments.append((remaining[idx][0], person_id))
-            new_people += 1
-            clustered_faces += len(member_indices)
+        new_people = 0
+        clustered_faces = 0
 
-        if all_assignments:
-            db.assign_faces_to_people(all_assignments)
+        if len(remaining) >= MIN_DISTINCT_MEDIA:
+            mat = np.vstack([r[2] for r in remaining]).astype(np.float32)
+            media_ids = [r[1] for r in remaining]
+            raw_clusters = _chinese_whispers_cluster(mat, media_ids)
 
-    logger.info(
-        "Face clustering complete: matched_existing=%d, new_people=%d, clustered_faces=%d",
-        matched_existing,
-        new_people,
-        clustered_faces,
-    )
-    return {
-        "matched_existing": matched_existing,
-        "new_people": new_people,
-        "clustered_faces": clustered_faces,
-    }
+            db_clusters: list[tuple[int, list[int]]] = [
+                (remaining[rep_idx][0], [remaining[idx][0] for idx in member_indices])
+                for rep_idx, member_indices in raw_clusters
+            ]
+            new_people, clustered_faces = db.create_people_and_assign_batch(db_clusters)
+
+        logger.info(
+            "Face clustering complete: cleaned=%d, matched_existing=%d, new_people=%d, clustered_faces=%d",
+            cleaned,
+            matched_existing,
+            new_people,
+            clustered_faces,
+        )
+        return {
+            "cleaned_orphans": cleaned,
+            "matched_existing": matched_existing,
+            "new_people": new_people,
+            "clustered_faces": clustered_faces,
+        }
+    finally:
+        _cluster_lock.release()

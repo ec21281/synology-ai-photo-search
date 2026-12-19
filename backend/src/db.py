@@ -370,7 +370,7 @@ class AppDB:
 
     # ---------------------- People / Faces ----------------------
 
-    def list_people(self, include_hidden: bool = False) -> list[dict[str, Any]]:
+    def list_people(self, include_hidden: bool = False, limit: int = 200) -> list[dict[str, Any]]:
         hidden_clause = "" if include_hidden else "WHERE p.is_hidden = FALSE"
         with self.pool.connection() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -389,7 +389,9 @@ class AppDB:
                     {hidden_clause}
                     GROUP BY p.id, p.name, p.is_hidden, cf.face_thumb
                     ORDER BY (p.name IS NOT NULL) DESC, COUNT(DISTINCT f.media_id) DESC, p.id ASC
-                    """
+                    LIMIT %s
+                    """,
+                    (limit,),
                 )
                 return cur.fetchall()
 
@@ -561,7 +563,12 @@ class AppDB:
                         COUNT(*) FILTER (WHERE index_status = 'error') AS error_files,
                         COUNT(*) FILTER (WHERE index_status = 'pending') AS pending_files,
                         (SELECT COUNT(*) FROM ocr_texts) AS ocr_entries,
-                        (SELECT COUNT(*) FROM people WHERE is_hidden = FALSE) AS people_count
+                        (
+                            SELECT COUNT(DISTINCT p.id)
+                            FROM people p
+                            JOIN faces f ON f.person_id = p.id
+                            WHERE p.is_hidden = FALSE
+                        ) AS people_count
                     FROM media_items
                     """
                 )

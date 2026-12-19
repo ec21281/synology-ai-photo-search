@@ -180,7 +180,7 @@ class MediaScanner:
                 prev = existing.get(rel_path)
                 if (
                     prev is not None
-                    and prev[1] == mtime_epoch
+                    and abs(prev[1] - mtime_epoch) <= 2
                     and prev[2] == file_size
                     and prev[3] == "done"
                     and prev[4] == self.settings.model_version
