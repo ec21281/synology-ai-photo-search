@@ -361,7 +361,12 @@ class AppDB:
                 row = cur.fetchone()
                 if not row or row[0] is None:
                     return None
-                return [float(x) for x in row[0]]
+                val = row[0]
+                if hasattr(val, "to_list"):
+                    return [float(x) for x in val.to_list()]
+                if hasattr(val, "to_numpy"):
+                    return [float(x) for x in val.to_numpy().tolist()]
+                return [float(x) for x in val]
 
     # ---------------------- People / Faces ----------------------
 

@@ -18,6 +18,14 @@ def _configure_conn(conn: psycopg.Connection) -> None:
     register_vector(conn)
 
 
+def _vec_to_numpy(val: Any) -> np.ndarray:
+    if hasattr(val, "to_numpy"):
+        return np.asarray(val.to_numpy(), dtype=np.float32)
+    if hasattr(val, "to_list"):
+        return np.asarray(val.to_list(), dtype=np.float32)
+    return np.asarray(val, dtype=np.float32)
+
+
 class WorkerDB:
     def __init__(self, database_url: str) -> None:
         self.pool = ConnectionPool(
@@ -185,7 +193,7 @@ class WorkerDB:
                     ORDER BY f.id ASC
                     """
                 )
-                return [(row[0], np.asarray(row[1], dtype=np.float32)) for row in cur.fetchall()]
+                return [(row[0], _vec_to_numpy(row[1])) for row in cur.fetchall()]
 
     def get_people_centroids(self) -> list[tuple[int, np.ndarray]]:
         with self.pool.connection() as conn:
@@ -201,7 +209,7 @@ class WorkerDB:
                     GROUP BY f.person_id
                     """
                 )
-                return [(row[0], np.asarray(row[1], dtype=np.float32)) for row in cur.fetchall()]
+                return [(row[0], _vec_to_numpy(row[1])) for row in cur.fetchall()]
 
     def create_person(self, cover_face_id: int) -> int:
         with self.pool.connection() as conn:
