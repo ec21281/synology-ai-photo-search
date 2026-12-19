@@ -61,7 +61,12 @@ class FaceEngine:
         if self._app is None:
             from insightface.app import FaceAnalysis
 
-            providers = resolve_ort_providers(self.settings.device)
+            # InsightFace does not disable enable_mem_pattern, which crashes on DirectML.
+            # Use CUDA if available, otherwise fast multi-core CPUExecutionProvider.
+            all_providers = resolve_ort_providers(self.settings.device)
+            providers = [p for p in all_providers if p != "DmlExecutionProvider"] or [
+                "CPUExecutionProvider"
+            ]
             logger.info(
                 "Loading InsightFace (%s) with providers=%s...",
                 self.settings.face_model_pack,

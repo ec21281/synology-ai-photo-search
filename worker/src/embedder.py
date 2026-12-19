@@ -126,12 +126,16 @@ class Siglip2Embedder:
 
         return local_model_path
 
-    def _build_session_options(self) -> ort.SessionOptions:
+    def _build_session_options(self, providers: list[str]) -> ort.SessionOptions:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = self.settings.omp_num_threads
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.enable_mem_pattern = True
+        if "DmlExecutionProvider" in providers:
+            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            opts.enable_mem_pattern = False
+        else:
+            opts.enable_mem_pattern = True
         return opts
 
     def _ensure_vision_loaded(self) -> ort.InferenceSession:
@@ -140,10 +144,10 @@ class Siglip2Embedder:
             providers = resolve_ort_providers(self.settings.device)
             self._vision_session = ort.InferenceSession(
                 model_path,
-                sess_options=self._build_session_options(),
+                sess_options=self._build_session_options(providers),
                 providers=providers,
             )
-            logger.info("SigLIP 2 vision session ready.")
+            logger.info("SigLIP 2 vision session ready (providers=%s).", providers)
         self._last_vision_used = time.monotonic()
         return self._vision_session
 
@@ -169,7 +173,7 @@ class Siglip2Embedder:
             providers = resolve_ort_providers(self.settings.device)
             self._text_session = ort.InferenceSession(
                 model_path,
-                sess_options=self._build_session_options(),
+                sess_options=self._build_session_options(providers),
                 providers=providers,
             )
             logger.info("SigLIP 2 text session ready.")

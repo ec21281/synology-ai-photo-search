@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$PhotosRoot,
 
@@ -33,13 +33,17 @@ if (-not (Test-Path $PythonExe)) {
     }
 }
 
-$Device = "auto"
+$Device = "cpu"
 if ($UseDirectML) { $Device = "dml" }
 elseif ($UseCuda) { $Device = "cuda" }
 
-Write-Host "[2/3] PC 고속 대량 인덱서 실행 시작..." -ForegroundColor Green
+Write-Host "[2/3] PC bulk indexer starting (device=$Device)..." -ForegroundColor Green
 & $PythonExe (Join-Path $ScriptDir "run.py") `
     --photos-root $PhotosRoot `
     --nas-url $NasUrl `
     --api-key $ApiKey `
     --device $Device
+
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Exited with code $LASTEXITCODE" -ForegroundColor Red
+}

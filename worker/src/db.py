@@ -223,11 +223,10 @@ class WorkerDB:
             return
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
-                for face_id, person_id in assignments:
-                    cur.execute(
-                        "UPDATE faces SET person_id = %s WHERE id = %s",
-                        (person_id, face_id),
-                    )
+                cur.executemany(
+                    "UPDATE faces SET person_id = %s WHERE id = %s",
+                    [(person_id, face_id) for face_id, person_id in assignments],
+                )
             conn.commit()
 
     def mark_media_error(
